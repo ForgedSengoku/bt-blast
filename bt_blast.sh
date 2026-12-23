@@ -9,23 +9,12 @@ RAW_MODE="${1:-loop}"
 DEVICE_NAME="${2:-Unknown}"
 FG_APP="${3:-}"
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 STATE_FILE="$HOME/.bt_state.flag"
 PID_FILE="$HOME/.bt_blast.pid"
+BT_HELPER_LOCAL="$HOME/.bt_helper.jar"
 BT_HELPER_REMOTE="/data/local/tmp/bt_helper.jar"
 SCAN_TIMEOUT_MS="${SCAN_TIMEOUT_MS:-4000}"
-BLACKLIST_TTL="${BLACKLIST_TTL:-30}"
-
-# Resolve helper JAR: explicit env override -> ~/.bt_helper.jar -> repo dist/bt_helper.jar
-if [ -n "${BT_HELPER_LOCAL:-}" ]; then
-    :
-elif [ -f "$HOME/.bt_helper.jar" ]; then
-    BT_HELPER_LOCAL="$HOME/.bt_helper.jar"
-elif [ -f "$SCRIPT_DIR/dist/bt_helper.jar" ]; then
-    BT_HELPER_LOCAL="$SCRIPT_DIR/dist/bt_helper.jar"
-else
-    BT_HELPER_LOCAL="$HOME/.bt_helper.jar"
-fi
+BLACKLIST_TTL="${BLACKLIST_TTL:-5}"
 
 MODE="run"
 case "${RAW_MODE,,}" in
@@ -81,7 +70,7 @@ stop_previous_watchdog() {
 }
 
 ensure_bt_helper() {
-    [ -f "$BT_HELPER_LOCAL" ] || { echo "ERROR: Missing $BT_HELPER_LOCAL (run ./build.sh first)"; return 1; }
+    [ -f "$BT_HELPER_LOCAL" ] || { echo "ERROR: Missing $BT_HELPER_LOCAL"; return 1; }
     local LOCAL_SIZE REMOTE_RAW REMOTE_SIZE
     LOCAL_SIZE=$(wc -c < "$BT_HELPER_LOCAL" 2>/dev/null | tr -dc '0-9')
     REMOTE_RAW=$(rish -c "stat -c %s '$BT_HELPER_REMOTE' 2>/dev/null || echo 0" 2>/dev/null) || return 1
@@ -106,7 +95,7 @@ on_stop() {
 # Stop any prior instance and stale rish processes first
 stop_previous_watchdog
 
-command -v rish >/dev/null 2>&1 || { echo "ERROR: rish not found (set up Shizuku rish in Termux)"; exit 1; }
+command -v rish >/dev/null 2>&1 || { echo "ERROR: rish not found"; exit 1; }
 
 # Explicit stop/disconnect mode
 if [ "$MODE" = "stop" ]; then

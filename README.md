@@ -48,17 +48,6 @@ bt-blast/
 
 ## Quick Start
 
-### Option A: Run directly from the cloned repo (uses prebuilt `dist/bt_helper.jar`)
-
-```bash
-git clone https://github.com/ForgedSengoku/bt-blast.git
-cd bt-blast
-chmod +x bt_blast.sh build.sh
-./bt_blast.sh
-```
-
-### Option B: Rebuild the JAR and install to `$HOME`
-
 ```bash
 git clone https://github.com/ForgedSengoku/bt-blast.git
 cd bt-blast
@@ -68,6 +57,8 @@ chmod +x build.sh bt_blast.sh
 ```
 
 `./build.sh --install` compiles `jar/BtHelper.java` into `dist/bt_helper.jar`, copies it to `~/.bt_helper.jar`, and installs `bt_blast.sh` to `~/bt_blast.sh`.
+
+*(If you want to skip rebuilding, copy `dist/bt_helper.jar` to `~/.bt_helper.jar` and run `./bt_blast.sh`.)*
 
 ---
 
@@ -90,16 +81,10 @@ The resulting `dist/bt_helper.jar` contains a single `classes.dex` archive that 
 
 ### Runtime Deployment
 
-When `bt_blast.sh` starts, it resolves the local JAR in order:
-
-1. `$BT_HELPER_LOCAL` (if explicitly set)
-2. `$HOME/.bt_helper.jar`
-3. `<repo>/dist/bt_helper.jar`
-
-It compares the local byte size against `/data/local/tmp/bt_helper.jar` via `rish`. If missing or outdated, it streams the JAR into `/data/local/tmp/bt_helper.jar` with `chmod 666`, then runs:
+When `bt_blast.sh` starts, it reads `$HOME/.bt_helper.jar` and compares its byte size against `/data/local/tmp/bt_helper.jar` via `rish`. If missing or outdated, it streams the JAR into `/data/local/tmp/bt_helper.jar` with `chmod 666`, then runs:
 
 ```sh
-CLASSPATH=/data/local/tmp/bt_helper.jar exec /system/bin/app_process /data/local/tmp --nice-name=bt_helper BtHelper daemon 4000 30 Unknown "" --watch-stdin
+CLASSPATH=/data/local/tmp/bt_helper.jar exec /system/bin/app_process /data/local/tmp --nice-name=bt_helper BtHelper daemon 4000 5 Unknown "" --watch-stdin
 ```
 
 A private FIFO keeps daemon stdin open; closing it on `Ctrl+C` signals immediate EOF shutdown inside Java before `pkill` cleans up any lingering `rish` processes.
@@ -125,8 +110,7 @@ A private FIFO keeps daemon stdin open; closing it on `Ctrl+C` signals immediate
 | Variable | Default | Description |
 | --- | --- | --- |
 | `SCAN_TIMEOUT_MS` | `4000` | Bluetooth discovery window per cycle (ms) |
-| `BLACKLIST_TTL` | `30` | Temporary in-RAM blacklist TTL (seconds) for transient failures or PIN dialogs |
-| `BT_HELPER_LOCAL` | auto | Custom path to `bt_helper.jar` |
+| `BLACKLIST_TTL` | `5` | Temporary in-RAM blacklist TTL (seconds) for transient failures or PIN dialogs |
 | `MIN_API` | `26` | Minimum Android API level passed to `d8` during `./build.sh` |
 
 ### Direct `BtHelper` Subcommands (via `rish`)
