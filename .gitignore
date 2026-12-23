@@ -1,0 +1,14 @@
+# Intermediate build output
+build/
+*.class
+
+# Runtime state files
+.bt_state.flag
+.bt_blast.pid
+*.pid
+*.flag
+
+# Temp / OS files
+*.tmp
+*.log
+.DS_Store
