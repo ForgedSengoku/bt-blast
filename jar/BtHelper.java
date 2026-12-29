@@ -68,7 +68,14 @@ public class BtHelper {
 
     private static final Pattern MAC_PATTERN = Pattern.compile("\\b([0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5})\\b");
     private static final Pattern REDACTED_MAC_SUFFIX_PATTERN = Pattern.compile("(?i)xx:xx:xx:xx:([0-9A-Fa-f]{2}:[0-9A-Fa-f]{2})");
+    private static final Pattern SHIM_RECORD_PATTERN = Pattern.compile("shim::legacy::record\\s+\\d+\\s+(?i)xx:xx:xx:xx:([0-9A-Fa-f]{2}:[0-9A-Fa-f]{2})\\s+\\S+\\s+cod:([0-9A-Fa-f]+-[0-9A-Fa-f]+-[0-9A-Fa-f]+).*?name:\"([^\"]*)\"");
+    private static final Pattern DUMPSYS_ADDR_PATTERN = Pattern.compile("(?:address|addr)=([0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5})");
+    private static final ConcurrentHashMap<String, Set<String>> knownMacsBySuffix = new ConcurrentHashMap<String, Set<String>>();
+    private static volatile boolean legacyLogSeeded = false;
+
     private static final Pattern NAME_PATTERN = Pattern.compile("Remote device name is:\\s*(.+?)\\s+type\\s*=\\s*\\d+\\s+([0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5})");
+    private static final Pattern HYPER_ALT_NAME_PATTERN = Pattern.compile("(?:deviceName|devName|mName|name)\\s*[:=]\\s*(?:\"([^\"]*)\"|([^,;\\r\\n\\]]+?)(?=\\s+(?:mac|addr|address|type|cod|rssi|bond)\\s*[:=]|[,;\\r\\n\\]]|$))");
+    private static final ConcurrentHashMap<String, String> lastDiscoveredNames = new ConcurrentHashMap<String, String>();
     private static final Pattern BOUNDS_PATTERN = Pattern.compile("bounds=\"\\[([0-9]+),([0-9]+)\\]\\[([0-9]+),([0-9]+)\\]\"");
     private static final Pattern BT_DEV_ROUTING_PATTERN = Pattern.compile("bt_a2dp|ble_headset|ble_speaker|ble_broadcast|hearing_aid", Pattern.CASE_INSENSITIVE);
     private static final Pattern BT_NAME_DUMP_PATTERN = Pattern.compile("mBluetoothName=([^\\r\\n]+)");
@@ -109,6 +116,7 @@ public class BtHelper {
     private static final int BLACKLIST_FAIL_THRESHOLD = 1;
 
     private static volatile boolean running = true;
+    private static volatile boolean isHyperOs = false;
     private static volatile boolean pinCancelled = false;
     private static volatile boolean hidCancelled = false;
     private static volatile boolean pairingActive = false;
@@ -141,6 +149,11 @@ public class BtHelper {
     }
 
     private static void runWithMainLooper(final Runnable work) {
+        if (isHyperOs) {
+            // Preserve direct main-thread execution on HyperOS 3 / MIUI (no Looper hijack needed)
+            work.run();
+            return;
+        }
         Thread worker = new Thread("BtHelperWorker") {
             public void run() {
                 try {
@@ -325,7 +338,28 @@ public class BtHelper {
         return new HashSet<String>(blacklistUntil.keySet());
     }
 
+    private static String getSystemProp(String key) {
+        try {
+            Class<?> spCls = Class.forName("android.os.SystemProperties");
+            Object val = spCls.getMethod("get", String.class).invoke(null, key);
+            return val == null ? "" : val.toString().trim();
+        } catch (Throwable ignored) {
+            return runShellCmd("getprop", key).trim();
+        }
+    }
+
+    private static boolean detectHyperOs() {
+        String miOs = getSystemProp("ro.mi.os.version.name");
+        if (!miOs.isEmpty()) return true;
+        String miui = getSystemProp("ro.miui.ui.version.name");
+        if (!miui.isEmpty()) return true;
+        String mfg = getSystemProp("ro.product.manufacturer").toLowerCase(Locale.ROOT);
+        return mfg.contains("xiaomi") || mfg.contains("redmi") || mfg.contains("poco");
+    }
+
     private static void initAndroid() throws Exception {
+        isHyperOs = detectHyperOs();
+
         Class<?> looperCls = Class.forName("android.os.Looper");
         try {
             looperCls.getMethod("prepareMainLooper").invoke(null);
@@ -784,13 +818,169 @@ public class BtHelper {
         return false;
     }
 
-    private static String safeName(Object dev) {
-        try {
-            String n = (String) bdCls.getMethod("getName").invoke(dev);
-            return n == null ? "" : n;
-        } catch (Throwable t) {
-            return "";
+    private static String cleanDeviceName(String raw) {
+        if (raw == null) return "";
+        StringBuilder sb = new StringBuilder(raw.length());
+        for (int i = 0; i < raw.length(); i++) {
+            char ch = raw.charAt(i);
+            if (ch >= 0x20 && ch != 0x7F) sb.append(ch);
         }
+        String trimmed = sb.toString().trim();
+        return "null".equalsIgnoreCase(trimmed) ? "" : trimmed;
+    }
+
+    private static String safeName(Object dev) {
+        if (dev == null) return "";
+        try {
+            String n = cleanDeviceName((String) bdCls.getMethod("getName").invoke(dev));
+            if (!n.isEmpty()) return n;
+        } catch (Throwable ignored) {}
+        try {
+            String a = cleanDeviceName((String) bdCls.getMethod("getAlias").invoke(dev));
+            if (!a.isEmpty()) return a;
+        } catch (Throwable ignored) {}
+        return "";
+    }
+
+    private static void rememberDiscoveredName(String mac, String name) {
+        if (mac == null || mac.isEmpty()) return;
+        String cleaned = cleanDeviceName(name);
+        if (!cleaned.isEmpty() && !"Unknown".equalsIgnoreCase(cleaned) && !"Unnamed".equalsIgnoreCase(cleaned)) {
+            lastDiscoveredNames.put(mac.toUpperCase(Locale.ROOT), cleaned);
+        }
+    }
+
+    private static String resolveDisplayName(String mac, Object dev) {
+        String n = safeName(dev);
+        if (!n.isEmpty()) {
+            rememberDiscoveredName(mac, n);
+            return n;
+        }
+        if (mac != null) {
+            String cached = lastDiscoveredNames.get(mac.toUpperCase(Locale.ROOT));
+            if (cached != null && !cached.isEmpty()) return cached;
+        }
+        return "Unknown";
+    }
+
+    private static String parseHyperAltName(String line) {
+        if (line == null) return "";
+        Matcher am = HYPER_ALT_NAME_PATTERN.matcher(line);
+        while (am.find()) {
+            String raw = am.group(1) != null ? am.group(1) : am.group(2);
+            String cand = cleanDeviceName(raw);
+            if (cand.isEmpty() || "null".equalsIgnoreCase(cand) || "unknown".equalsIgnoreCase(cand) ||
+                cand.startsWith("0x") || cand.startsWith("0X") || cand.contains("=") ||
+                MAC_PATTERN.matcher(cand).find()) {
+                continue;
+            }
+            return cand;
+        }
+        return "";
+    }
+
+    private static boolean isValidBtMac(String mac) {
+        if (mac == null || mac.length() != 17) return false;
+        String up = mac.toUpperCase(Locale.ROOT);
+        if ("00:00:00:00:00:00".equals(up) || "02:00:00:00:00:00".equals(up) || "FF:FF:FF:FF:FF:FF".equals(up)) {
+            return false;
+        }
+        return MAC_PATTERN.matcher(up).matches();
+    }
+
+    private static void rememberMac(String mac) {
+        if (!isValidBtMac(mac)) return;
+        String up = mac.toUpperCase(Locale.ROOT);
+        String suffix = up.substring(up.length() - 5);
+        Set<String> set = knownMacsBySuffix.get(suffix);
+        if (set == null) {
+            set = ConcurrentHashMap.newKeySet();
+            Set<String> prev = knownMacsBySuffix.putIfAbsent(suffix, set);
+            if (prev != null) set = prev;
+        }
+        set.add(up);
+    }
+
+    private static class ShimRecordInfo {
+        String name = "";
+        String cod = "";
+    }
+
+    private static Map<String, ShimRecordInfo> seedKnownMacsAndReadShim(boolean scanLogcat) {
+        Map<String, ShimRecordInfo> shimBySuffix = new HashMap<String, ShimRecordInfo>();
+
+        try {
+            Set<?> bonded = (Set<?>) baCls.getMethod("getBondedDevices").invoke(adapter);
+            if (bonded != null) {
+                for (Object dev : bonded) {
+                    rememberMac((String) bdCls.getMethod("getAddress").invoke(dev));
+                }
+            }
+        } catch (Throwable ignored) {}
+
+        try {
+            List<?> recent = (List<?>) baCls.getMethod("getMostRecentlyConnectedDevices").invoke(adapter);
+            if (recent != null) {
+                for (Object dev : recent) {
+                    rememberMac((String) bdCls.getMethod("getAddress").invoke(dev));
+                }
+            }
+        } catch (Throwable ignored) {}
+
+        // Harvest unredacted BT MACs (e.g. onAudioDevicesAdded: address=88:99:12:9B:59:21)
+        // and device names/CoDs (shim::legacy::record) from dumpsys bluetooth_manager.
+        String btDump = runShellCmd("dumpsys", "bluetooth_manager");
+        if (!btDump.isEmpty()) {
+            Matcher am = DUMPSYS_ADDR_PATTERN.matcher(btDump);
+            while (am.find()) {
+                rememberMac(am.group(1));
+            }
+            Matcher sm = SHIM_RECORD_PATTERN.matcher(btDump);
+            while (sm.find()) {
+                String suffix = sm.group(1).toUpperCase(Locale.ROOT);
+                ShimRecordInfo info = new ShimRecordInfo();
+                info.cod = sm.group(2);
+                info.name = cleanDeviceName(sm.group(3));
+                if (!info.name.isEmpty() || !shimBySuffix.containsKey(suffix)) {
+                    shimBySuffix.put(suffix, info);
+                }
+            }
+        }
+
+        // Harvest unredacted BT MACs from dumpsys audio (SCO/A2DP device inventory events).
+        String audioDump = runShellCmd("dumpsys", "audio");
+        if (!audioDump.isEmpty()) {
+            Matcher am = DUMPSYS_ADDR_PATTERN.matcher(audioDump);
+            while (am.find()) {
+                rememberMac(am.group(1));
+            }
+        }
+
+        // One-time scan of recent Telecom / MR2 / AudioDeviceInventory logcat for previously seen full BT MACs
+        if (scanLogcat || !legacyLogSeeded) {
+            legacyLogSeeded = true;
+            Process p = null;
+            try {
+                p = new ProcessBuilder("logcat", "-d", "-s",
+                    "MR2ServiceImpl:I", "Telecom:I", "AS.AudioDeviceInventory:I").start();
+                try (BufferedReader br = new BufferedReader(new InputStreamReader(p.getInputStream()))) {
+                    String line;
+                    while ((line = br.readLine()) != null) {
+                        Matcher mm = MAC_PATTERN.matcher(line);
+                        while (mm.find()) {
+                            rememberMac(mm.group(1));
+                        }
+                    }
+                }
+                p.waitFor(3L, TimeUnit.SECONDS);
+            } catch (Throwable ignored) {
+                if (p != null) {
+                    try { p.destroyForcibly(); } catch (Throwable ignored2) {}
+                }
+            }
+        }
+
+        return shimBySuffix;
     }
 
     private static boolean hasHidUuid(Object dev) {
@@ -946,7 +1136,11 @@ public class BtHelper {
         try {
             String addr = (String) bdCls.getMethod("getAddress").invoke(dev);
             String name = safeName(dev);
-            if (name.isEmpty() && extraName != null) name = extraName;
+            if (name.isEmpty() && extraName != null) name = cleanDeviceName(extraName);
+            if (name.isEmpty() && addr != null) {
+                String cached = lastDiscoveredNames.get(addr.toUpperCase(Locale.ROOT));
+                if (cached != null) name = cached;
+            }
             forbidHidPolicy(dev);
             if (hidProxy != null) {
                 try {
@@ -1082,6 +1276,7 @@ public class BtHelper {
 
     private static class DiscoveredEntry {
         String name = "";
+        boolean nameIsComplete = false;
         boolean bleAudioHint = false;
         boolean bleHidHint = false;
         String source = "classic";
@@ -1102,9 +1297,19 @@ public class BtHelper {
                 i = next;
                 continue;
             }
-            if ((type == 0x08 || type == 0x09) && entry.name.isEmpty()) {
+            if (type == 0x09) {
+                // Complete Local Name always overrides shortened/empty name
                 try {
-                    String n = new String(scanRecord, dataStart, dataLen, StandardCharsets.UTF_8).trim();
+                    String n = cleanDeviceName(new String(scanRecord, dataStart, dataLen, StandardCharsets.UTF_8));
+                    if (!n.isEmpty()) {
+                        entry.name = n;
+                        entry.nameIsComplete = true;
+                    }
+                } catch (Throwable ignored) {}
+            } else if (type == 0x08 && !entry.nameIsComplete && entry.name.isEmpty()) {
+                // Shortened Local Name used only if no complete name is known
+                try {
+                    String n = cleanDeviceName(new String(scanRecord, dataStart, dataLen, StandardCharsets.UTF_8));
                     if (!n.isEmpty()) entry.name = n;
                 } catch (Throwable ignored) {}
             } else if (type == 0x02 || type == 0x03) {
@@ -1138,7 +1343,89 @@ public class BtHelper {
         }
     }
 
+    private static Map<String, DiscoveredEntry> runDiscoveryHyperOs(long scanMs) throws Exception {
+        String sinceTs = new SimpleDateFormat("MM-dd HH:mm:ss.SSS", Locale.US)
+            .format(new Date(System.currentTimeMillis() - 1000L));
+
+        cancelDiscoveryQuietly();
+
+        boolean started = false;
+        try {
+            started = (Boolean) baCls.getMethod("startDiscovery").invoke(adapter);
+        } catch (Throwable ignored) {}
+        if (started) {
+            long end = System.currentTimeMillis() + scanMs;
+            while (running && System.currentTimeMillis() < end) {
+                long rem = end - System.currentTimeMillis();
+                Thread.sleep(Math.min(200L, Math.max(20L, rem)));
+            }
+            cancelDiscoveryQuietly();
+        }
+
+        LinkedHashMap<String, DiscoveredEntry> found = new LinkedHashMap<String, DiscoveredEntry>();
+        if (!running) return found;
+
+        Process p = new ProcessBuilder("logcat", "-d", "-T", sinceTs, "-s", "HyperRemoteDevicesAdapter:D").start();
+        try (BufferedReader br = new BufferedReader(new InputStreamReader(p.getInputStream()))) {
+            String line;
+            while ((line = br.readLine()) != null) {
+                Matcher nm = NAME_PATTERN.matcher(line);
+                if (nm.find()) {
+                    String devName = cleanDeviceName(nm.group(1));
+                    String mac = nm.group(2).toUpperCase(Locale.ROOT);
+                    DiscoveredEntry de = found.get(mac);
+                    if (de == null) {
+                        de = new DiscoveredEntry();
+                        de.source = "hyperos_classic";
+                        found.put(mac, de);
+                    }
+                    if (!devName.isEmpty()) {
+                        de.name = devName;
+                        de.nameIsComplete = true;
+                        rememberDiscoveredName(mac, devName);
+                    }
+                    continue;
+                }
+                Matcher mm = MAC_PATTERN.matcher(line);
+                if (mm.find()) {
+                    String mac = mm.group(1).toUpperCase(Locale.ROOT);
+                    DiscoveredEntry de = found.get(mac);
+                    if (de == null) {
+                        de = new DiscoveredEntry();
+                        de.source = "hyperos_classic";
+                        found.put(mac, de);
+                    }
+                    if (!de.nameIsComplete && de.name.isEmpty()) {
+                        String alt = parseHyperAltName(line);
+                        if (!alt.isEmpty()) {
+                            de.name = alt;
+                            rememberDiscoveredName(mac, alt);
+                        }
+                    }
+                }
+            }
+        }
+        p.waitFor(3L, TimeUnit.SECONDS);
+
+        // Fill any blank discovery names from previous cache so we never revert to empty string
+        for (Map.Entry<String, DiscoveredEntry> e : found.entrySet()) {
+            DiscoveredEntry de = e.getValue();
+            if (de.name.isEmpty()) {
+                String cached = lastDiscoveredNames.get(e.getKey());
+                if (cached != null && !cached.isEmpty()) de.name = cached;
+            }
+        }
+        return found;
+    }
+
     private static Map<String, DiscoveredEntry> runDiscovery(long scanMs) throws Exception {
+        if (isHyperOs) {
+            return runDiscoveryHyperOs(scanMs);
+        }
+        return runDiscoveryAosp(scanMs);
+    }
+
+    private static Map<String, DiscoveredEntry> runDiscoveryAosp(long scanMs) throws Exception {
         String sinceTs = new SimpleDateFormat("MM-dd HH:mm:ss.SSS", Locale.US)
             .format(new Date(System.currentTimeMillis() - 1000L));
 
@@ -1166,6 +1453,7 @@ public class BtHelper {
                         if ("onLeScan".equals(mn) && args != null && args.length >= 3 && args[0] != null) {
                             try {
                                 String addr = ((String) bdCls.getMethod("getAddress").invoke(args[0])).toUpperCase(Locale.ROOT);
+                                rememberMac(addr);
                                 byte[] sr = (args[2] instanceof byte[]) ? (byte[]) args[2] : null;
                                 synchronized (foundLock) {
                                     DiscoveredEntry de = found.get(addr);
@@ -1174,9 +1462,9 @@ public class BtHelper {
                                         de.source = "ble";
                                         found.put(addr, de);
                                     }
-                                    if (de.name.isEmpty()) {
-                                        String n = safeName(args[0]);
-                                        if (!n.isEmpty()) de.name = n;
+                                    String devName = safeName(args[0]);
+                                    if (!devName.isEmpty() && !de.nameIsComplete) {
+                                        de.name = devName;
                                     }
                                     parseBleScanRecord(sr, de);
                                 }
@@ -1217,26 +1505,12 @@ public class BtHelper {
             }
         }
 
-        // Build suffix lookup from bonded devices so AOSP/Motorola redacted bt_btif_dm logcat lines
-        // ("xx:xx:xx:xx:XX:YY") resolve in-range saved audio devices accurately.
-        Map<String, List<Object>> bondedBySuffix = new HashMap<String, List<Object>>();
-        try {
-            Set<?> bonded = (Set<?>) baCls.getMethod("getBondedDevices").invoke(adapter);
-            if (bonded != null) {
-                for (Object dev : bonded) {
-                    String addr = ((String) bdCls.getMethod("getAddress").invoke(dev)).toUpperCase(Locale.ROOT);
-                    if (addr.length() >= 5) {
-                        String suffix = addr.substring(addr.length() - 5);
-                        List<Object> list = bondedBySuffix.get(suffix);
-                        if (list == null) {
-                            list = new ArrayList<Object>();
-                            bondedBySuffix.put(suffix, list);
-                        }
-                        list.add(dev);
-                    }
-                }
-            }
-        } catch (Throwable ignored) {}
+        // Refresh RAM suffix -> full MAC cache from bonded, recent, dumpsys bluetooth_manager,
+        // dumpsys audio, and Telecom/MR2 logcat so AOSP/Motorola redacted bt_btif_dm lines
+        // ("xx:xx:xx:xx:XX:YY") resolve both bonded and previously connected unbonded devices!
+        Map<String, ShimRecordInfo> shimBySuffix = seedKnownMacsAndReadShim(false);
+        Set<String> reportedUnresolvedSuffixes = new HashSet<String>();
+        Method getRemote = baCls.getMethod("getRemoteDevice", String.class);
 
         // Read both HyperOS 3 unredacted tag (HyperRemoteDevicesAdapter:D) and AOSP/Motorola tag (bt_btif_dm:I)
         Process p = new ProcessBuilder("logcat", "-d", "-T", sinceTs, "-s",
@@ -1246,15 +1520,20 @@ public class BtHelper {
             while ((line = br.readLine()) != null) {
                 Matcher nm = NAME_PATTERN.matcher(line);
                 if (nm.find()) {
-                    String devName = nm.group(1).trim();
+                    String devName = cleanDeviceName(nm.group(1));
                     String mac = nm.group(2).toUpperCase(Locale.ROOT);
+                    rememberMac(mac);
                     synchronized (foundLock) {
                         DiscoveredEntry de = found.get(mac);
                         if (de == null) {
                             de = new DiscoveredEntry();
                             found.put(mac, de);
                         }
-                        de.name = devName;
+                        if (!devName.isEmpty()) {
+                            de.name = devName;
+                            de.nameIsComplete = true;
+                            rememberDiscoveredName(mac, devName);
+                        }
                         de.source = "classic";
                     }
                     continue;
@@ -1262,6 +1541,7 @@ public class BtHelper {
                 Matcher mm = MAC_PATTERN.matcher(line);
                 if (mm.find()) {
                     String mac = mm.group(1).toUpperCase(Locale.ROOT);
+                    rememberMac(mac);
                     synchronized (foundLock) {
                         if (!found.containsKey(mac)) {
                             found.put(mac, new DiscoveredEntry());
@@ -1274,21 +1554,35 @@ public class BtHelper {
                     Matcher sm = REDACTED_MAC_SUFFIX_PATTERN.matcher(line);
                     if (sm.find()) {
                         String suffix = sm.group(1).toUpperCase(Locale.ROOT);
-                        List<Object> matches = bondedBySuffix.get(suffix);
-                        if (matches != null) {
-                            for (Object dev : matches) {
-                                String addr = ((String) bdCls.getMethod("getAddress").invoke(dev)).toUpperCase(Locale.ROOT);
-                                String name = safeName(dev);
+                        Set<String> matches = knownMacsBySuffix.get(suffix);
+                        ShimRecordInfo shim = shimBySuffix.get(suffix);
+                        if (matches != null && !matches.isEmpty()) {
+                            for (String addr : matches) {
+                                Object dev = null;
+                                String name = "";
+                                try {
+                                    dev = getRemote.invoke(adapter, addr);
+                                    name = safeName(dev);
+                                } catch (Throwable ignored) {}
+                                if (name.isEmpty() && shim != null) name = shim.name;
+                                if (shim != null && !shim.name.isEmpty() && !name.isEmpty() && !name.equalsIgnoreCase(shim.name)) {
+                                    continue;
+                                }
                                 synchronized (foundLock) {
                                     DiscoveredEntry de = found.get(addr);
                                     if (de == null) {
                                         de = new DiscoveredEntry();
-                                        de.source = "classic_bonded_range";
+                                        de.source = "classic_suffix_resolved";
                                         found.put(addr, de);
                                     }
-                                    if (de.name.isEmpty() && !name.isEmpty()) de.name = name;
+                                    if (!name.isEmpty() && !de.nameIsComplete) {
+                                        de.name = name;
+                                        de.nameIsComplete = true;
+                                    }
                                 }
                             }
+                        } else if (shim != null && !shim.name.isEmpty() && reportedUnresolvedSuffixes.add(suffix)) {
+                            log("SKIPPED (Android 15 redacted MAC, pair once in Settings): " + shim.name + " (xx:xx:xx:xx:" + suffix.toLowerCase(Locale.ROOT) + ") [cod=" + shim.cod + "]");
                         }
                     }
                 }
@@ -1296,7 +1590,18 @@ public class BtHelper {
         }
         p.waitFor(3L, TimeUnit.SECONDS);
 
+        // Fill any blank BLE names from shim::legacy::record suffix match
         synchronized (foundLock) {
+            for (Map.Entry<String, DiscoveredEntry> e : found.entrySet()) {
+                DiscoveredEntry de = e.getValue();
+                if (de.name.isEmpty() && e.getKey().length() >= 5) {
+                    String suffix = e.getKey().substring(e.getKey().length() - 5).toUpperCase(Locale.ROOT);
+                    ShimRecordInfo shim = shimBySuffix.get(suffix);
+                    if (shim != null && !shim.name.isEmpty()) {
+                        de.name = shim.name;
+                    }
+                }
+            }
             return new LinkedHashMap<String, DiscoveredEntry>(found);
         }
     }
@@ -1339,7 +1644,8 @@ public class BtHelper {
             if (isPermanentlyBlocked(mac, name, entryName)) {
                 continue;
             }
-            String displayName = name.isEmpty() ? entryName : name;
+            String displayName = !name.isEmpty() ? name : (!entryName.isEmpty() ? entryName : "Unknown");
+            if (!"Unknown".equals(displayName)) rememberDiscoveredName(mac, displayName);
             if (isBlacklisted(blacklist, mac, displayName)) {
                 if (daemonMode) {
                     log("SKIPPED (" + blTtlSec + "s RAM blacklist): " + displayName + " (" + mac + ")");
@@ -1412,10 +1718,12 @@ public class BtHelper {
         List<Object> list = buildInRangeAudioList(scanMs, Collections.<String>emptySet(), false, false, 0L);
         for (Object dev : list) {
             String addr = (String) bdCls.getMethod("getAddress").invoke(dev);
-            String name = safeName(dev);
+            String name = resolveDisplayName(addr, dev);
+            Object btClass = dev.getClass().getMethod("getBluetoothClass").invoke(dev);
+            String icon = getDeviceIconLabel(dev, btClass);
             int bond = (Integer) bdCls.getMethod("getBondState").invoke(dev);
             boolean conn = (Boolean) bdCls.getMethod("isConnected").invoke(dev);
-            log("CANDIDATE|" + addr + "|" + name + "|bond=" + bond + "|conn=" + conn);
+            log("CANDIDATE|" + addr + "|" + name + "|icon=" + icon + "|bond=" + bond + "|conn=" + conn);
         }
         System.exit(0);
     }
@@ -1445,7 +1753,7 @@ public class BtHelper {
             if (!running) return "STOPPED";
             if (++tried > 7) break;
             String addr = (String) bdCls.getMethod("getAddress").invoke(dev);
-            String name = safeName(dev);
+            String name = resolveDisplayName(addr, dev);
             if (isPermanentlyBlocked(addr, name) || isBlacklisted(blacklist, addr, name)) continue;
             Object btClass = dev.getClass().getMethod("getBluetoothClass").invoke(dev);
             if (isBlockedPeripheral(btClass, name) || hasHidUuid(dev)) {
@@ -1620,6 +1928,7 @@ public class BtHelper {
         DialogWatcher watcher = new DialogWatcher();
         activeWatcher = watcher;
         watcher.start();
+        log("PLATFORM: " + (isHyperOs ? "HyperOS/MIUI (classic HyperRemoteDevicesAdapter discovery)" : "AOSP/Motorola (BLE+classic discovery)"));
 
         boolean inBt = false;
         boolean didInitDisc = false;

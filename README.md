@@ -155,10 +155,11 @@ Bluetooth discovery uses Android's **Class of Device (the device icon)** and **p
 - **No permanent disk blacklist:** both the session-permanent HID list (`permanentBlocked`) and the TTL failure/PIN list (`blacklistUntil`) live strictly in RAM.
 - **No wasted re-inspection:** once a gamepad/keyboard/controller/HID device is detected, its MAC and name are skipped before calling `getRemoteDevice()`, `getBluetoothClass()`, or `hasHidUuid()` on subsequent scans.
 - **No unpairing saved audio devices:** out-of-range or timed-out audio devices are never unpaired — only blocked HID/peripherals are removed.
-- **Discovery notes (HyperOS 3 & Motorola Android 15):**
-  - `app_process` cannot receive `ACTION_FOUND` broadcasts on either HyperOS 3 or AOSP/Motorola Android 15 (`ActivityManagerService` drops broadcasts for unmanaged `app_process` callers).
-  - **HyperOS 3 (POCO X6 5G):** `BluetoothLeScanner` is denied for `com.android.shell`, so `BtHelper` triggers `startDiscovery()` and reads unredacted MACs from `logcat -s HyperRemoteDevicesAdapter:D`.
-  - **Motorola Edge 40 Neo (Android 15):** `startLeScan()` works natively (because `BtHelper` pumps `Looper.loop()` on the main thread via `runWithMainLooper`), and `bt_btif_dm:I` logcat entries redact Classic MACs as `xx:xx:xx:xx:XX:YY` — `BtHelper` resolves those suffixes against `getBondedDevices()` for in-range saved audio devices. Unbonded Classic-only devices with redacted MACs still cannot have `createBond()` initiated automatically from shell, though auto-tapping **Pair** (`com.android.settings/.bluetooth.BluetoothPairingDialog`), `HID_HOST` blocking (`0`), and volume/media control all work immediately.
+- **Single unified JAR with automatic runtime detection (`detectHyperOs()`):**
+  - `BtHelper` automatically detects **HyperOS / MIUI** (`ro.mi.os.version.name`, `ro.miui.ui.version.name`, or Xiaomi/Redmi/POCO manufacturer) vs **AOSP / Motorola** at startup and branches internally:
+  - **HyperOS 3 (POCO X6 5G):** runs directly on the main thread (no `Looper.loop()` hijack, no `startLeScan()`), discovers via `logcat -s HyperRemoteDevicesAdapter:D`, caches discovered names in `lastDiscoveredNames` (plus `getAlias()` and alternate `deviceName=`/`name=` log formats) so newly discovered devices don't lose their name when `getName()` returns `null`.
+  - **Motorola Edge 40 Neo (Android 15) / AOSP:** pumps `Looper.loop()` on the main thread for native BLE `startLeScan()` (complete/shortened name, 16-bit UUID, and Appearance HID/Audio parsing), and resolves redacted `bt_btif_dm:I` suffixes (`xx:xx:xx:xx:XX:YY`) against bonded/recent devices, `dumpsys bluetooth_manager`, `dumpsys audio`, and Telecom/MR2 logcat (cross-checked with `shim::legacy::record`).
+  - `app_process` cannot receive `ACTION_FOUND` broadcasts on either HyperOS 3 or Motorola Android 15 (`ActivityManagerService` drops broadcasts for unmanaged `app_process` callers).
   - **Offline saved devices:** `disconnect-hid` only kicks and removes *actively connecting/connected* HID/peripherals; offline saved devices are permanently ignored in RAM without deleting user pairings.
 
 ---
