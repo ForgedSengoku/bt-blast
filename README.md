@@ -1,20 +1,27 @@
 # bt-blast
 
-Low-latency Bluetooth audio auto-connect and playback daemon for **Android 16 / HyperOS 3** powered by **Termux + Shizuku (`rish`)** and a native DEX helper JAR (`bt_helper.jar`).
+Low-latency Bluetooth audio auto-connect and playback daemon for **Android 15 / 16 (HyperOS 3 & Motorola)** powered by **Termux + Shizuku (`rish`)** and a native DEX helper JAR (`bt_helper.jar`).
 
 Instead of polling slow shell loops (`adb`, `termux-volume`, `dumpsys`, `uiautomator dump`), all hot loops run inside a single `app_process` Java daemon (`BtHelper`) over **one persistent `rish` session**:
 
 - Auto-enables Bluetooth when disabled (`BLE_ON` / OFF).
-- Discovers nearby **in-range** audio devices strictly by **Bluetooth device icon/class & audio profile UUIDs** (including car audio, headphones, headsets, earbuds, speakers — never unpairing saved audio devices).
-- Permanently ignores HID/peripheral devices (**gamepads, controllers, keyboards, mice, watches, phones, laptops, TVs**) for the session without re-inspecting them.
+- Discovers nearby **in-range** audio devices via dual-mode scanning (**BLE `startLeScan` on main `Looper.loop()`** + Classic `logcat` parsing for `HyperRemoteDevicesAdapter:D` and `bt_btif_dm:I`), filtered strictly by **Bluetooth device icon/class & audio profile UUIDs** (including car audio, headphones, headsets, earbuds, speakers — never unpairing saved audio devices).
+- Permanently ignores HID/peripheral devices (**gamepads, controllers, keyboards, mice, watches, phones, laptops, TVs**) for the session without re-inspecting them; offline saved pairings are ignored in RAM instead of deleted, while actively connecting/connected HID devices are kicked and removed.
 - Handles UI prompts in real time via `UiAutomation` (with `uiautomator` fallback):
   - Auto-taps **Pair** / **Pair & connect** on Just Works pairing prompts (unchecking contacts/messages access first).
   - Auto-taps **Don't allow** on standalone contacts/messages permission dialogs.
-  - Auto-taps **Yes** / **Raise** / **OK** on Android 16 / HyperOS 3 **high-volume / safe hearing** warning dialogs.
+  - Auto-taps **Yes** / **Raise** / **OK** on **high-volume / safe hearing** warning dialogs.
   - Cancels **PIN entry (`EditText`)** dialogs and HID pairing prompts.
 - Keeps Bluetooth media volume pinned at **100%** via `IAudioService.setStreamVolume` and auto-resumes paused playback via `ISessionManager` binder calls (~150 ms loop).
 - On disconnect, immediately pauses media and sets volume to **0**, then resumes discovery.
 - Clean `Ctrl+C` (`INT` / `TERM` / `HUP` / `EXIT`) shutdown that closes the stdin FIFO guard, cancels discovery, disconnects `UiAutomation`, and terminates all `rish` / `ShizukuShellLoader` / `bt_helper` processes.
+
+## Tested Devices
+
+| Device | OS / Build | Status |
+| --- | --- | --- |
+| **POCO X6 5G** (`garnet`) | HyperOS 3 (`OS3.0`) / Android 16 | Tested |
+| **Motorola Edge 40 Neo** (`manaus`) | Android 15 (SDK 35, `V1TMS35H.3-45-3-2-11`) | Tested |
 
 ---
 
@@ -36,7 +43,7 @@ bt-blast/
 
 ## Requirements
 
-- **Termux** on Android (tested on POCO X6 5G, HyperOS 3 / Android 16)
+- **Termux** on Android (tested on **POCO X6 5G**, HyperOS 3 / Android 16, and **Motorola Edge 40 Neo**, Android 15)
 - **Shizuku** running and **`rish`** configured in Termux (`command -v rish`)
 - *Only if rebuilding `dist/bt_helper.jar` from source:*
   ```bash
@@ -148,7 +155,11 @@ Bluetooth discovery uses Android's **Class of Device (the device icon)** and **p
 - **No permanent disk blacklist:** both the session-permanent HID list (`permanentBlocked`) and the TTL failure/PIN list (`blacklistUntil`) live strictly in RAM.
 - **No wasted re-inspection:** once a gamepad/keyboard/controller/HID device is detected, its MAC and name are skipped before calling `getRemoteDevice()`, `getBluetoothClass()`, or `hasHidUuid()` on subsequent scans.
 - **No unpairing saved audio devices:** out-of-range or timed-out audio devices are never unpaired — only blocked HID/peripherals are removed.
-- **Discovery note (HyperOS 3):** `app_process` cannot receive `ACTION_FOUND` broadcasts and `BluetoothLeScanner` is blocked for `com.android.shell`, so `BtHelper` triggers `startDiscovery()` and reads `logcat -s HyperRemoteDevicesAdapter:D`.
+- **Discovery notes (HyperOS 3 & Motorola Android 15):**
+  - `app_process` cannot receive `ACTION_FOUND` broadcasts on either HyperOS 3 or AOSP/Motorola Android 15 (`ActivityManagerService` drops broadcasts for unmanaged `app_process` callers).
+  - **HyperOS 3 (POCO X6 5G):** `BluetoothLeScanner` is denied for `com.android.shell`, so `BtHelper` triggers `startDiscovery()` and reads unredacted MACs from `logcat -s HyperRemoteDevicesAdapter:D`.
+  - **Motorola Edge 40 Neo (Android 15):** `startLeScan()` works natively (because `BtHelper` pumps `Looper.loop()` on the main thread via `runWithMainLooper`), and `bt_btif_dm:I` logcat entries redact Classic MACs as `xx:xx:xx:xx:XX:YY` — `BtHelper` resolves those suffixes against `getBondedDevices()` for in-range saved audio devices. Unbonded Classic-only devices with redacted MACs still cannot have `createBond()` initiated automatically from shell, though auto-tapping **Pair** (`com.android.settings/.bluetooth.BluetoothPairingDialog`), `HID_HOST` blocking (`0`), and volume/media control all work immediately.
+  - **Offline saved devices:** `disconnect-hid` only kicks and removes *actively connecting/connected* HID/peripherals; offline saved devices are permanently ignored in RAM without deleting user pairings.
 
 ---
 

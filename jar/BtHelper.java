@@ -67,6 +67,7 @@ public class BtHelper {
     ));
 
     private static final Pattern MAC_PATTERN = Pattern.compile("\\b([0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5})\\b");
+    private static final Pattern REDACTED_MAC_SUFFIX_PATTERN = Pattern.compile("(?i)xx:xx:xx:xx:([0-9A-Fa-f]{2}:[0-9A-Fa-f]{2})");
     private static final Pattern NAME_PATTERN = Pattern.compile("Remote device name is:\\s*(.+?)\\s+type\\s*=\\s*\\d+\\s+([0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5})");
     private static final Pattern BOUNDS_PATTERN = Pattern.compile("bounds=\"\\[([0-9]+),([0-9]+)\\]\\[([0-9]+),([0-9]+)\\]\"");
     private static final Pattern BT_DEV_ROUTING_PATTERN = Pattern.compile("bt_a2dp|ble_headset|ble_speaker|ble_broadcast|hearing_aid", Pattern.CASE_INSENSITIVE);
@@ -139,8 +140,29 @@ public class BtHelper {
         System.out.flush();
     }
 
+    private static void runWithMainLooper(final Runnable work) {
+        Thread worker = new Thread("BtHelperWorker") {
+            public void run() {
+                try {
+                    work.run();
+                    System.exit(0);
+                } catch (Throwable t) {
+                    t.printStackTrace(System.err);
+                    System.exit(1);
+                }
+            }
+        };
+        worker.start();
+        try {
+            Class.forName("android.os.Looper").getMethod("loop").invoke(null);
+        } catch (Throwable t) {
+            t.printStackTrace(System.err);
+            System.exit(1);
+        }
+    }
+
     public static void main(String[] args) {
-        String cmd = args.length > 0 ? args[0] : "scan-and-connect";
+        final String cmd = args.length > 0 ? args[0] : "scan-and-connect";
         try {
             initAndroid();
             if ("vol-get".equals(cmd)) {
@@ -150,26 +172,43 @@ public class BtHelper {
             } else if ("vol-zero".equals(cmd)) {
                 cmdVolSet(0);
             } else if ("list".equals(cmd)) {
-                long scanMs = args.length > 1 ? Long.parseLong(args[1]) : 4000L;
-                cmdList(scanMs);
+                final long scanMs = args.length > 1 ? Long.parseLong(args[1]) : 4000L;
+                runWithMainLooper(new Runnable() {
+                    public void run() {
+                        try { cmdList(scanMs); } catch (Throwable t) { throw new RuntimeException(t); }
+                    }
+                });
             } else if ("scan-and-connect".equals(cmd)) {
-                long scanMs = args.length > 1 ? Long.parseLong(args[1]) : 4000L;
-                Set<String> blacklist = parseBlacklist(args.length > 2 ? args[2] : "");
-                cmdScanAndConnect(scanMs, blacklist);
+                final long scanMs = args.length > 1 ? Long.parseLong(args[1]) : 4000L;
+                final Set<String> blacklist = parseBlacklist(args.length > 2 ? args[2] : "");
+                runWithMainLooper(new Runnable() {
+                    public void run() {
+                        try { cmdScanAndConnect(scanMs, blacklist); } catch (Throwable t) { throw new RuntimeException(t); }
+                    }
+                });
             } else if ("disconnect-hid".equals(cmd)) {
                 cmdDisconnectHid(Arrays.copyOfRange(args, 1, args.length));
             } else if ("stop".equals(cmd)) {
                 cmdStop();
             } else if ("daemon".equals(cmd)) {
-                long scanMs = args.length > 1 ? parseLongOr(args[1], 4000L) : 4000L;
-                long blTtlSec = args.length > 2 ? parseLongOr(args[2], 30L) : 30L;
-                String devHint = args.length > 3 ? args[3] : "Unknown";
-                String fgHint = args.length > 4 ? args[4] : "";
-                boolean watchStdin = false;
+                final long scanMs = args.length > 1 ? parseLongOr(args[1], 4000L) : 4000L;
+                final long blTtlSec = args.length > 2 ? parseLongOr(args[2], 30L) : 30L;
+                final String devHint = args.length > 3 ? args[3] : "Unknown";
+                final String fgHint = args.length > 4 ? args[4] : "";
+                boolean watchStdinTmp = false;
                 for (int i = 5; i < args.length; i++) {
-                    if ("--watch-stdin".equals(args[i])) watchStdin = true;
+                    if ("--watch-stdin".equals(args[i])) watchStdinTmp = true;
                 }
-                cmdDaemon(scanMs, Math.max(1L, blTtlSec) * 1000L, devHint, fgHint, watchStdin);
+                final boolean watchStdin = watchStdinTmp;
+                runWithMainLooper(new Runnable() {
+                    public void run() {
+                        try {
+                            cmdDaemon(scanMs, Math.max(1L, blTtlSec) * 1000L, devHint, fgHint, watchStdin);
+                        } catch (Throwable t) {
+                            throw new RuntimeException(t);
+                        }
+                    }
+                });
             } else {
                 System.err.println("Unknown command: " + cmd);
                 System.exit(2);
@@ -986,10 +1025,15 @@ public class BtHelper {
             }
 
             Object btClass = dev.getClass().getMethod("getBluetoothClass").invoke(dev);
-            if ((conn || bond == BOND_BONDING || bond == BOND_BONDED) && (isBlockedPeripheral(btClass, name) || hasHidUuid(dev))) {
-                if (conn || bond == BOND_BONDING || hasHidUuid(dev) || isBlockedPeripheral(btClass, name)) {
-                    kickDevice(dev, hasHidUuid(dev) ? "hid_uuid_detected" : "blocked_peripheral", blacklistTtlMs, name);
+            if (isBlockedPeripheral(btClass, name) || hasHidUuid(dev)) {
+                String reason = hasHidUuid(dev) ? "hid_uuid_detected" : "blocked_peripheral";
+                if (conn || bond == BOND_BONDING) {
+                    // Actively connecting/connected -> kick & unpair immediately
+                    kickDevice(dev, reason, blacklistTtlMs, name);
                     kickedAny = true;
+                } else {
+                    // Offline saved device -> ignore permanently in RAM without deleting user's saved pairing
+                    permanentlyBlockDevice(addr, name, null, reason + "_saved_ignored");
                 }
             }
         }
@@ -1036,26 +1080,167 @@ public class BtHelper {
         } catch (Throwable ignored) {}
     }
 
-    private static Map<String, String> runDiscovery(long scanMs) throws Exception {
+    private static class DiscoveredEntry {
+        String name = "";
+        boolean bleAudioHint = false;
+        boolean bleHidHint = false;
+        String source = "classic";
+    }
+
+    private static void parseBleScanRecord(byte[] scanRecord, DiscoveredEntry entry) {
+        if (scanRecord == null || scanRecord.length == 0 || entry == null) return;
+        int i = 0;
+        while (i < scanRecord.length) {
+            int len = scanRecord[i] & 0xFF;
+            if (len == 0) break;
+            int next = i + 1 + len;
+            if (next > scanRecord.length) break;
+            int type = scanRecord[i + 1] & 0xFF;
+            int dataStart = i + 2;
+            int dataLen = len - 1;
+            if (dataLen <= 0) {
+                i = next;
+                continue;
+            }
+            if ((type == 0x08 || type == 0x09) && entry.name.isEmpty()) {
+                try {
+                    String n = new String(scanRecord, dataStart, dataLen, StandardCharsets.UTF_8).trim();
+                    if (!n.isEmpty()) entry.name = n;
+                } catch (Throwable ignored) {}
+            } else if (type == 0x02 || type == 0x03) {
+                // 16-bit Service Class UUIDs (little-endian)
+                for (int j = dataStart; j + 1 < next; j += 2) {
+                    int uuid16 = (scanRecord[j] & 0xFF) | ((scanRecord[j + 1] & 0xFF) << 8);
+                    if (uuid16 == 0x1124 || uuid16 == 0x1812) {
+                        entry.bleHidHint = true;
+                    } else if (uuid16 == 0x110B || uuid16 == 0x110D || uuid16 == 0x1108 ||
+                               uuid16 == 0x111E || uuid16 == 0x184E || uuid16 == 0x1850 ||
+                               uuid16 == 0x1853 || uuid16 == 0x1855) {
+                        entry.bleAudioHint = true;
+                    }
+                }
+            } else if (type == 0x19 && dataLen >= 2) {
+                // BLE Appearance (little-endian)
+                int appearance = (scanRecord[dataStart] & 0xFF) | ((scanRecord[dataStart + 1] & 0xFF) << 8);
+                int category = appearance >> 6;
+                // 0x00F = HID (0x03C0..0x03FF: keyboard, mouse, joystick, gamepad)
+                if (category == 0x00F) {
+                    entry.bleHidHint = true;
+                } else if (appearance >= 0x0840 && appearance <= 0x087F) {
+                    // Generic Media Player / Audio Sink range
+                    entry.bleAudioHint = true;
+                } else if (appearance >= 0x0940 && appearance <= 0x094F) {
+                    // Hearing Aid / Headset / Speaker / Earbuds appearance range
+                    entry.bleAudioHint = true;
+                }
+            }
+            i = next;
+        }
+    }
+
+    private static Map<String, DiscoveredEntry> runDiscovery(long scanMs) throws Exception {
         String sinceTs = new SimpleDateFormat("MM-dd HH:mm:ss.SSS", Locale.US)
             .format(new Date(System.currentTimeMillis() - 1000L));
 
         cancelDiscoveryQuietly();
 
-        boolean started = (Boolean) baCls.getMethod("startDiscovery").invoke(adapter);
-        if (started) {
-            long end = System.currentTimeMillis() + scanMs;
-            while (running && System.currentTimeMillis() < end) {
-                long rem = end - System.currentTimeMillis();
-                Thread.sleep(Math.min(200L, Math.max(20L, rem)));
-            }
-            cancelDiscoveryQuietly();
+        final LinkedHashMap<String, DiscoveredEntry> found = new LinkedHashMap<String, DiscoveredEntry>();
+        final Object foundLock = new Object();
+
+        // Start native BLE/dual-mode scan (callbacks are dispatched to main Looper pumped by runWithMainLooper;
+        // safely caught & skipped on HyperOS 3/MIUI where shell BLE scanning is denied).
+        Object bleCallback = null;
+        Class<?> leCbCls = null;
+        boolean bleStarted = false;
+        try {
+            leCbCls = Class.forName("android.bluetooth.BluetoothAdapter$LeScanCallback");
+            bleCallback = Proxy.newProxyInstance(
+                leCbCls.getClassLoader(),
+                new Class<?>[] { leCbCls },
+                new InvocationHandler() {
+                    public Object invoke(Object proxy, Method method, Object[] args) {
+                        String mn = method.getName();
+                        if ("hashCode".equals(mn)) return Integer.valueOf(System.identityHashCode(proxy));
+                        if ("equals".equals(mn)) return Boolean.valueOf(proxy == (args != null && args.length > 0 ? args[0] : null));
+                        if ("toString".equals(mn)) return "BtBlastLeScanCb";
+                        if ("onLeScan".equals(mn) && args != null && args.length >= 3 && args[0] != null) {
+                            try {
+                                String addr = ((String) bdCls.getMethod("getAddress").invoke(args[0])).toUpperCase(Locale.ROOT);
+                                byte[] sr = (args[2] instanceof byte[]) ? (byte[]) args[2] : null;
+                                synchronized (foundLock) {
+                                    DiscoveredEntry de = found.get(addr);
+                                    if (de == null) {
+                                        de = new DiscoveredEntry();
+                                        de.source = "ble";
+                                        found.put(addr, de);
+                                    }
+                                    if (de.name.isEmpty()) {
+                                        String n = safeName(args[0]);
+                                        if (!n.isEmpty()) de.name = n;
+                                    }
+                                    parseBleScanRecord(sr, de);
+                                }
+                            } catch (Throwable ignored) {}
+                        }
+                        return null;
+                    }
+                }
+            );
+            bleStarted = (Boolean) baCls.getMethod("startLeScan", leCbCls).invoke(adapter, bleCallback);
+        } catch (Throwable ignored) {
+            bleStarted = false;
         }
 
-        LinkedHashMap<String, String> found = new LinkedHashMap<String, String>();
-        if (!running) return found;
+        boolean started = false;
+        try {
+            started = (Boolean) baCls.getMethod("startDiscovery").invoke(adapter);
+        } catch (Throwable ignored) {}
 
-        Process p = new ProcessBuilder("logcat", "-d", "-T", sinceTs, "-s", "HyperRemoteDevicesAdapter:D").start();
+        try {
+            if (started || bleStarted) {
+                long end = System.currentTimeMillis() + scanMs;
+                while (running && System.currentTimeMillis() < end) {
+                    long rem = end - System.currentTimeMillis();
+                    Thread.sleep(Math.min(200L, Math.max(20L, rem)));
+                }
+            }
+        } finally {
+            if (started) cancelDiscoveryQuietly();
+            if (bleStarted && bleCallback != null && leCbCls != null) {
+                try { baCls.getMethod("stopLeScan", leCbCls).invoke(adapter, bleCallback); } catch (Throwable ignored) {}
+            }
+        }
+
+        if (!running) {
+            synchronized (foundLock) {
+                return new LinkedHashMap<String, DiscoveredEntry>(found);
+            }
+        }
+
+        // Build suffix lookup from bonded devices so AOSP/Motorola redacted bt_btif_dm logcat lines
+        // ("xx:xx:xx:xx:XX:YY") resolve in-range saved audio devices accurately.
+        Map<String, List<Object>> bondedBySuffix = new HashMap<String, List<Object>>();
+        try {
+            Set<?> bonded = (Set<?>) baCls.getMethod("getBondedDevices").invoke(adapter);
+            if (bonded != null) {
+                for (Object dev : bonded) {
+                    String addr = ((String) bdCls.getMethod("getAddress").invoke(dev)).toUpperCase(Locale.ROOT);
+                    if (addr.length() >= 5) {
+                        String suffix = addr.substring(addr.length() - 5);
+                        List<Object> list = bondedBySuffix.get(suffix);
+                        if (list == null) {
+                            list = new ArrayList<Object>();
+                            bondedBySuffix.put(suffix, list);
+                        }
+                        list.add(dev);
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
+
+        // Read both HyperOS 3 unredacted tag (HyperRemoteDevicesAdapter:D) and AOSP/Motorola tag (bt_btif_dm:I)
+        Process p = new ProcessBuilder("logcat", "-d", "-T", sinceTs, "-s",
+            "HyperRemoteDevicesAdapter:D", "bt_btif_dm:I").start();
         try (BufferedReader br = new BufferedReader(new InputStreamReader(p.getInputStream()))) {
             String line;
             while ((line = br.readLine()) != null) {
@@ -1063,35 +1248,77 @@ public class BtHelper {
                 if (nm.find()) {
                     String devName = nm.group(1).trim();
                     String mac = nm.group(2).toUpperCase(Locale.ROOT);
-                    found.put(mac, devName);
+                    synchronized (foundLock) {
+                        DiscoveredEntry de = found.get(mac);
+                        if (de == null) {
+                            de = new DiscoveredEntry();
+                            found.put(mac, de);
+                        }
+                        de.name = devName;
+                        de.source = "classic";
+                    }
                     continue;
                 }
                 Matcher mm = MAC_PATTERN.matcher(line);
                 if (mm.find()) {
                     String mac = mm.group(1).toUpperCase(Locale.ROOT);
-                    if (!found.containsKey(mac)) {
-                        found.put(mac, "");
+                    synchronized (foundLock) {
+                        if (!found.containsKey(mac)) {
+                            found.put(mac, new DiscoveredEntry());
+                        }
+                    }
+                    continue;
+                }
+                // Motorola / AOSP redacted EIR discovery log: "EIR UUIDs for xx:xx:xx:xx:59:21:"
+                if (line.contains("btif_dm_search_devices_evt") || line.contains("EIR UUIDs for")) {
+                    Matcher sm = REDACTED_MAC_SUFFIX_PATTERN.matcher(line);
+                    if (sm.find()) {
+                        String suffix = sm.group(1).toUpperCase(Locale.ROOT);
+                        List<Object> matches = bondedBySuffix.get(suffix);
+                        if (matches != null) {
+                            for (Object dev : matches) {
+                                String addr = ((String) bdCls.getMethod("getAddress").invoke(dev)).toUpperCase(Locale.ROOT);
+                                String name = safeName(dev);
+                                synchronized (foundLock) {
+                                    DiscoveredEntry de = found.get(addr);
+                                    if (de == null) {
+                                        de = new DiscoveredEntry();
+                                        de.source = "classic_bonded_range";
+                                        found.put(addr, de);
+                                    }
+                                    if (de.name.isEmpty() && !name.isEmpty()) de.name = name;
+                                }
+                            }
+                        }
                     }
                 }
             }
         }
         p.waitFor(3L, TimeUnit.SECONDS);
-        return found;
+
+        synchronized (foundLock) {
+            return new LinkedHashMap<String, DiscoveredEntry>(found);
+        }
     }
 
     private static List<Object> buildInRangeAudioList(long scanMs, Set<String> blacklist, boolean includeBonded, boolean daemonMode, long blTtlSec) throws Exception {
-        Map<String, String> discovered = runDiscovery(scanMs);
+        Map<String, DiscoveredEntry> discovered = runDiscovery(scanMs);
 
         List<Object> discoveredAudio = new ArrayList<Object>();
         Set<String> seenAddrs = new HashSet<String>();
         Method getRemote = baCls.getMethod("getRemoteDevice", String.class);
 
-        for (Map.Entry<String, String> entry : discovered.entrySet()) {
+        for (Map.Entry<String, DiscoveredEntry> entry : discovered.entrySet()) {
             String mac = entry.getKey();
-            String entryName = entry.getValue();
+            DiscoveredEntry de = entry.getValue();
+            String entryName = de.name;
 
             // Skip permanently blocked HID/gamepad/controller devices immediately WITHOUT looking at them
             if (isPermanentlyBlocked(mac, entryName)) {
+                continue;
+            }
+            if (de.bleHidHint) {
+                permanentlyBlockDevice(mac, entryName, null, "ble_hid_advertisement");
                 continue;
             }
             if (isBlacklisted(blacklist, mac, entryName)) {
@@ -1131,10 +1358,11 @@ public class BtHelper {
                 permanentlyBlockDevice(mac, name, entryName, "hid_uuid_discovery");
                 continue;
             }
-            if (isAudioDevice(dev, btClass, displayName) && seenAddrs.add(mac)) {
+            boolean audioOk = isAudioDevice(dev, btClass, displayName) || de.bleAudioHint;
+            if (audioOk && seenAddrs.add(mac)) {
                 discoveredAudio.add(dev);
             } else if (daemonMode && seenAddrs.add(mac)) {
-                String icon = getDeviceIconLabel(dev, btClass);
+                String icon = de.bleAudioHint ? "BLE_AUDIO" : getDeviceIconLabel(dev, btClass);
                 log("SKIPPED (no audio icon [" + icon + "]): " + displayName + " (" + mac + ")");
             }
         }
@@ -1960,10 +2188,13 @@ public class BtHelper {
         // Fallback watcher if UiAutomation is unavailable
         private void fallbackTapDialog() {
             String focus = runShellCmd("dumpsys", "window", "displays");
-            boolean hasBt = focus.contains("com.xiaomi.bluetooth") || focus.contains("BluetoothPairing") ||
-                focus.contains("PairingActivity") || focus.contains("BluetoothPermission");
+            boolean hasBt = focus.contains("com.xiaomi.bluetooth") || focus.contains("BluetoothPairingDialog") ||
+                focus.contains("BluetoothPairing") || focus.contains("PairingActivity") ||
+                focus.contains("BluetoothPermissionActivity") || focus.contains("BluetoothPermission");
             boolean hasVolCheck = System.currentTimeMillis() < volumeWarnHuntUntil &&
-                (focus.contains("mCurrentFocus=") && (focus.contains("SysUI") || focus.contains("systemui") || focus.contains("AlertDialog") || focus.contains("Volume")));
+                (focus.contains("mCurrentFocus=") && (focus.contains("SysUI") || focus.contains("systemui") ||
+                    focus.contains("AlertDialog") || focus.contains("Volume") ||
+                    focus.contains("SafetyWarning") || focus.contains("CsdWarning")));
             if (!hasBt && !hasVolCheck) return;
 
             String xmlPath = "/data/local/tmp/bt_ui.xml";
