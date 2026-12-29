@@ -75,6 +75,7 @@ public class BtHelper {
 
     private static final Pattern NAME_PATTERN = Pattern.compile("Remote device name is:\\s*(.+?)\\s+type\\s*=\\s*\\d+\\s+([0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5})");
     private static final Pattern HYPER_ALT_NAME_PATTERN = Pattern.compile("(?:deviceName|devName|mName|name)\\s*[:=]\\s*(?:\"([^\"]*)\"|([^,;\\r\\n\\]]+?)(?=\\s+(?:mac|addr|address|type|cod|rssi|bond)\\s*[:=]|[,;\\r\\n\\]]|$))");
+    private static final Set<String> loggedNoAudioMacs = ConcurrentHashMap.newKeySet();
     private static final ConcurrentHashMap<String, String> lastDiscoveredNames = new ConcurrentHashMap<String, String>();
     private static final Pattern BOUNDS_PATTERN = Pattern.compile("bounds=\"\\[([0-9]+),([0-9]+)\\]\\[([0-9]+),([0-9]+)\\]\"");
     private static final Pattern BT_DEV_ROUTING_PATTERN = Pattern.compile("bt_a2dp|ble_headset|ble_speaker|ble_broadcast|hearing_aid", Pattern.CASE_INSENSITIVE);
@@ -1668,8 +1669,11 @@ public class BtHelper {
             if (audioOk && seenAddrs.add(mac)) {
                 discoveredAudio.add(dev);
             } else if (daemonMode && seenAddrs.add(mac)) {
-                String icon = de.bleAudioHint ? "BLE_AUDIO" : getDeviceIconLabel(dev, btClass);
-                log("SKIPPED (no audio icon [" + icon + "]): " + displayName + " (" + mac + ")");
+                // Only log named non-audio devices once per session (don't spam unnamed BLE beacons every scan)
+                if (!"Unknown".equals(displayName) && loggedNoAudioMacs.add(mac.toLowerCase(Locale.ROOT))) {
+                    String icon = de.bleAudioHint ? "BLE_AUDIO" : getDeviceIconLabel(dev, btClass);
+                    log("SKIPPED (no audio icon [" + icon + "]): " + displayName + " (" + mac + ")");
+                }
             }
         }
         Collections.shuffle(discoveredAudio);
